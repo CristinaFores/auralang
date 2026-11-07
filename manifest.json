@@ -1,16 +1,39 @@
 {
   "manifest_version": 3,
-  "name": "AuraLang",
+  "name": "__MSG_extensionName__",
   "version": "1.1.0",
-  "description": "Traduce el audio de cualquier pestaña en tiempo real. Transcripción local con Whisper, sin API key ni cuenta.",
+  "description": "__MSG_extensionDescription__",
+  "default_locale": "en",
   "permissions": [
     "tabCapture",
     "offscreen",
     "storage",
     "unlimitedStorage",
     "activeTab",
-    "sidePanel"
+    "scripting",
+    "declarativeNetRequest",
+    "declarativeNetRequestWithHostAccess"
   ],
+  "host_permissions": [
+    "https://translate.googleapis.com/*",
+    "https://api.mymemory.translated.net/*",
+    "https://fanyi-api.baidu.com/*",
+    "https://index-translate.bilibili.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "index_translate_origin",
+        "enabled": true,
+        "path": "rules/index-translate-origin.json"
+      }
+    ]
+  },
   "background": {
     "service_worker": "src/background/index.ts",
     "type": "module"
@@ -27,6 +50,12 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
+  "web_accessible_resources": [
+    {
+      "resources": ["src/popup/index.html", "assets/*"],
+      "matches": ["<all_urls>"]
+    }
+  ],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
   }

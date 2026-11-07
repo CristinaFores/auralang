@@ -1,7 +1,12 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
-import type { TranslationState, ExtensionMessage, UserConfig, TranscriptUpdatePayload } from '../../types'
-import type { ModelStatus } from '../../asr/types'
-import { speak, stopSpeech, onSpeakingChange } from '../../services/ttsService'
+import type {
+  CaptureStateResponse,
+  ExtensionMessage,
+  TranslationState,
+  UserConfig,
+} from '../../types'
+import { externalApiPermissionOrigin } from '../../services/translationService'
+import { upsertTranscriptUpdate } from './transcriptUpdates'
 
 export interface UseTranslationReturn {
   state: TranslationState
@@ -9,7 +14,10 @@ export interface UseTranslationReturn {
 }
 
 export function useTranslation(
-  config: Pick<UserConfig, 'targetLanguage' | 'sourceLanguage' | 'asrMode' | 'voiceVolume' | 'originalVolume'>,
+  config: Pick<
+    UserConfig,
+    'targetLanguage' | 'sourceLanguage' | 'asrMode' | 'originalVolume' | 'translation' | 'finalTranslation'
+  >,
 ): UseTranslationReturn {
   const [state, setState] = useState<TranslationState>({
     isActive: false,
@@ -18,27 +26,31 @@ export function useTranslation(
     error: null,
     transcripts: [],
     modelStatus: null,
-    speakingOriginal: null,
   })
 
-  // The translation voice runs HERE in the side panel, not in the offscreen
-  // document: Chrome throttles speechSynthesis in offscreen docs, so the voice
-  // was unreliable/silent. The panel is a focused document with real audio.
-  const targetLangRef = useRef(config.targetLanguage)
-  targetLangRef.current = config.targetLanguage
-  const voiceVolumeRef = useRef(config.voiceVolume)
-  voiceVolumeRef.current = config.voiceVolume
+  const captureStateVersionRef = useRef(0)
 
-  // Silence the current utterance immediately when the voice is muted.
+  // The original audio is replayed by the offscreen document (Chrome mutes a
+  // captured tab), so a slider change must be forwarded while capture runs.
   useEffect(() => {
-    if (config.voiceVolume === 0) stopSpeech()
-  }, [config.voiceVolume])
+    if (!state.isActive) return
+    void Promise.resolve(chrome.runtime.sendMessage<ExtensionMessage>({
+      type: 'SET_ORIGINAL_VOLUME',
+      payload: { volume: config.originalVolume },
+    })).catch(() => undefined)
+  }, [config.originalVolume, state.isActive])
 
   useEffect(() => {
+    const requestedCaptureStateVersion = captureStateVersionRef.current
     chrome.runtime.sendMessage<ExtensionMessage>(
       { type: 'GET_CAPTURE_STATE' },
-      (response: { active?: boolean } | undefined) => {
-        if (chrome.runtime.lastError) return
+      (response: CaptureStateResponse | undefined) => {
+        if (
+          chrome.runtime.lastError
+          || captureStateVersionRef.current !== requestedCaptureStateVersion
+        ) {
+          return
+        }
         if (response?.active) {
           setState((prev) => ({ ...prev, isActive: true }))
         }
@@ -62,7 +74,7 @@ export function useTranslation(
         setState((prev) => ({ ...prev, isModelReady: true }))
       }
       if (message.type === 'MODEL_STATUS') {
-        const payload = message.payload as ModelStatus
+        const payload = message.payload
         setState((prev) => ({
           ...prev,
           modelStatus: payload,
@@ -70,11 +82,11 @@ export function useTranslation(
         }))
       }
       if (message.type === 'ERROR') {
-        const payload = message.payload as { message: string }
+        const payload = message.payload
         setState((prev) => ({ ...prev, error: payload.message }))
       }
       if (message.type === 'CAPTURE_ENDED') {
-        stopSpeech()
+        captureStateVersionRef.current += 1
         setState((prev) => ({
           ...prev,
           isActive: false,
@@ -83,72 +95,127 @@ export function useTranslation(
         }))
       }
       if (message.type === 'TRANSCRIPT_UPDATE') {
-        const payload = message.payload as TranscriptUpdatePayload
-        // Speak the translation here in the panel (reliable audio). The chunk
-        // arrives twice; the first emit has translated === null, so this only
-        // fires once the translation is in. Volume 0 = muted, so skip speaking.
-        if (payload.translated && voiceVolumeRef.current > 0) {
-          speak(payload.translated, targetLangRef.current, payload.original, voiceVolumeRef.current)
-        }
+        const payload = message.payload
         setState((prev) => {
-          // Each chunk arrives twice: first transcription-only, then with the
-          // translation filled in — same original, so update in place.
-          const transcripts = [...prev.transcripts]
-          const last = transcripts[transcripts.length - 1]
-          if (last && last.original === payload.original) {
-            transcripts[transcripts.length - 1] = payload
-          } else {
-            transcripts.push(payload)
-          }
-          return { ...prev, transcripts: transcripts.slice(-50) }
+          return { ...prev, transcripts: upsertTranscriptUpdate(prev.transcripts, payload) }
         })
       }
     }
     chrome.runtime.onMessage.addListener(handler)
 
-    // Karaoke highlight is driven locally now that speaking happens in the panel.
-    onSpeakingChange((original) => {
-      setState((prev) => ({ ...prev, speakingOriginal: original }))
-    })
-
     return () => {
       chrome.runtime.onMessage.removeListener(handler)
-      stopSpeech()
     }
   }, [])
 
-  const toggle = useCallback(() => {
+  const toggle = useCallback(async () => {
     const starting = !state.isActive
-    stopSpeech() // cut any queued/current utterance on both start and stop
+    if (starting) {
+      const provider = config.translation.provider
+      const mainHandlesFinal =
+        provider === 'openai-compatible' || provider === 'index-translate'
+      const finalExternalEnabled =
+        config.finalTranslation.enabled && !mainHandlesFinal
+      const origins: string[] = []
+
+      if (mainHandlesFinal) {
+        try {
+          origins.push(externalApiPermissionOrigin(config.translation))
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'externalApiSetupFailed'
+          setState((prev) => ({ ...prev, error: message }))
+          return
+        }
+      } else if (!finalExternalEnabled) {
+        // The main service only fills provisional captions when a final API is
+        // configured. Its host is in host_permissions; never let a missing
+        // preview grant block the LLM path.
+        if (provider === 'baidu') {
+          origins.push('https://fanyi-api.baidu.com/*')
+        } else if (provider === 'mymemory') {
+          origins.push('https://api.mymemory.translated.net/*')
+        }
+      }
+
+      if (finalExternalEnabled) {
+        try {
+          origins.push(externalApiPermissionOrigin({
+            provider: config.finalTranslation.provider,
+            baseUrl: config.finalTranslation.baseUrl,
+            model: config.finalTranslation.model,
+            apiKey: config.finalTranslation.apiKey,
+            appId: '',
+          }))
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'externalApiSetupFailed'
+          setState((prev) => ({ ...prev, error: message }))
+          return
+        }
+      }
+
+      // Ask for the service hosts explicitly: a rebuilt extension can still be
+      // running an older manifest whose host_permissions do not include them,
+      // and a cross-origin request without that grant fails as a CORS error.
+      if (origins.length > 0) {
+        try {
+          const granted = await chrome.permissions.request({ origins })
+          if (!granted) {
+            setState((prev) => ({
+              ...prev,
+              error: mainHandlesFinal || finalExternalEnabled
+                ? 'externalApiPermissionDenied'
+                : 'translationPermissionDenied',
+            }))
+            return
+          }
+        } catch (error) {
+          // A host already granted through host_permissions may not be
+          // requestable. Embedded extension pages can also refuse the prompt;
+          // in both cases an existing grant is enough to continue.
+          const alreadyGranted = await chrome.permissions
+            .contains({ origins })
+            .catch(() => false)
+          if (!alreadyGranted) {
+            const message = error instanceof Error ? error.message : 'externalApiSetupFailed'
+            setState((prev) => ({ ...prev, error: message }))
+            return
+          }
+        }
+      }
+    }
+
+    captureStateVersionRef.current += 1
     // Clear the transcript only when starting a new session — keep it visible
     // after Stop so the user can still read what was said.
     setState((prev) => ({
       ...prev,
       isLoading: true,
       error: null,
-      ...(starting ? { transcripts: [], speakingOriginal: null } : {}),
+      ...(starting ? { transcripts: [] } : {}),
     }))
 
-    const type: ExtensionMessage['type'] = state.isActive ? 'STOP_CAPTURE' : 'START_CAPTURE'
+    const message: ExtensionMessage = state.isActive
+      ? { type: 'STOP_CAPTURE' }
+      : {
+          type: 'START_CAPTURE',
+          payload: {
+            targetLanguage: config.targetLanguage,
+            sourceLanguage: config.sourceLanguage,
+            asrMode: config.asrMode,
+            originalVolume: config.originalVolume,
+            translation: config.translation,
+            finalTranslation: config.finalTranslation,
+          },
+        }
 
     chrome.runtime.sendMessage<ExtensionMessage>(
-      {
-        type,
-        payload: state.isActive
-          ? undefined
-          : {
-              targetLanguage: config.targetLanguage,
-              sourceLanguage: config.sourceLanguage,
-              asrMode: config.asrMode,
-              originalVolume: config.originalVolume,
-            },
-      },
+      message,
       (response: { success: boolean; error?: string }) => {
         if (chrome.runtime.lastError || !response?.success) {
           setState((prev) => ({
             ...prev,
             isLoading: false,
-            error: chrome.runtime.lastError?.message ?? response?.error ?? 'Unknown error',
+            error: chrome.runtime.lastError?.message ?? response?.error ?? 'unknownError',
           }))
           return
         }
@@ -159,7 +226,7 @@ export function useTranslation(
         }))
       },
     )
-  }, [state.isActive, config.targetLanguage, config.sourceLanguage, config.asrMode, config.originalVolume])
+  }, [state.isActive, config.targetLanguage, config.sourceLanguage, config.asrMode, config.originalVolume, config.translation, config.finalTranslation])
 
   return { state, toggle }
 }
